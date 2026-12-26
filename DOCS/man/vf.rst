@@ -396,6 +396,63 @@ Available mpv-only filters are:
         libswscale and other FFmpeg components completely ignore this.
         ``none`` is available only starting from libplacebo vN.344.0.
 
+``k7e=model=<path>[:library=<path>][:runtime=<path>][:backend=dml][:device=0][:threads=1][:streams=2][:quality=efficient][:output-format=auto]``
+    Apply an ONNX super-resolution model through K7sEngine on Windows 11 x64.
+    The model must expose one NCHW input and one NCHW output. One- and
+    three-channel outputs are supported, and the input may contain an odd
+    number of temporally stacked frames. Video is converted automatically to
+    the input format required by the model. Temporally stacked models use
+    repeated edge frames at the beginning and end.
+
+    ``model``
+        Path to the ONNX model. FP32, FP16, and mixed-precision graphs with
+        FP32/FP16 tensor I/O are accepted when their external tensor type is
+        supported by K7sEngine.
+
+    ``library``
+        Optional path to ``K7sEngine.dll``. By default, K7sEngine is loaded
+        from the process library search path.
+
+    ``runtime``
+        Optional path to ONNX Runtime's ``onnxruntime.dll``. If omitted,
+        K7sEngine looks beside ``K7sEngine.dll`` first and then on ``PATH``.
+        CUDA 13.5 and cuDNN 9.29 runtimes are packaged beside the engine.
+
+    ``backend``
+        Select ``dml``, ``cuda``, or ``trt``. This build implements ``dml``
+        and ``cuda``. CUDA uses ORT v1.32.0 with the bundled CUDA 13.5 runtime.
+
+    ``device``
+        DirectML/CUDA device index. Default: 0.
+
+    ``threads``
+        ONNX Runtime intra/inter-op CPU thread count. Default: 1.
+
+    ``streams``
+        Number of concurrent inference jobs. Results are returned in source
+        order. Increase only as GPU memory permits. Default: 2.
+
+    ``output-format``
+        Select ``rgb24``, ``rgb48``, ``gbrp8``, ``gbrp10``, ``gbrp16``,
+        ``rgba``, ``yuv420p``, ``yuv422p``, ``yuv444p``, ``yuva444p``,
+        ``yuv420p10``, ``yuv422p10``, ``yuv444p10``, ``rgba64``,
+        ``yuv420p16``, ``yuv422p16``, ``yuv444p16``, or ``yuva444p16``.
+        ``auto`` retains alpha only when the source has it.
+
+    ``quality``
+        Select ``auto``, ``standard``, ``high``, or ``efficient``. Auto uses
+        standard mode for 8-bit sources and high mode for higher bit depths.
+        Efficient mode ignores source bit depth and alpha; RGB models use the
+        8-bit planar path and luma-only models use 8-bit YUV. High mode uses
+        GBRP16/RGBA64 for RGB models and YUV/YUVA444P16 for luma models.
+        Explicit ``output-format`` takes precedence. Default: ``efficient``.
+
+    Example on Windows 11:
+
+        ``mpv video.mkv --vf=k7e=model=~~/models/anime.onnx``
+
+        ``mpv video.mkv --vf=k7e=backend=cuda:model=~~/models/anime.onnx``
+
 ``lavfi=graph[:sws-flags[:o=opts]]``
     Filter video using FFmpeg's libavfilter.
 
