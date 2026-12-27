@@ -448,6 +448,12 @@ Available mpv-only filters are:
         creating ONNX sessions or constructing conversion graphs. Equal to the
         threshold still runs inference. Omit or leave empty to disable.
 
+    Dolby Vision Profile 5 keeps the existing legacy super-resolution path.
+    The filter emits one warning per playback that 3-channel RGB models still
+    use the generic DOVI-to-RGB conversion and that DOVI reshaping is not
+    fully supported yet. Image metadata continues through the existing
+    attribute-copy path.
+
     ``output-format``
         Select ``rgb24``, ``rgb48``, ``gbrp8``, ``gbrp10``, ``gbrp16``,
         ``rgba``, ``yuv420p``, ``yuv422p``, ``yuv444p``, ``yuva444p``,

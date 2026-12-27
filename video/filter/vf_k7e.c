@@ -198,6 +198,7 @@ struct priv {
     bool resolution_decided;
     bool passthrough;
     bool engine_initialized;
+    bool dovi_warning_logged;
 
     struct mp_thread_pool *thread_pool;
     mp_mutex job_lock;
@@ -840,10 +841,28 @@ static void resolve_quality(
             : K7SENGINE_QUALITY_STANDARD;
 }
 
+static bool image_has_dovi(const struct mp_image *source)
+{
+    return source->params.repr.sys ==
+               PL_COLOR_SYSTEM_DOLBYVISION ||
+           source->dovi ||
+           source->params.repr.dovi;
+}
+
 static bool configure_input_format(struct mp_filter *f,
                                    struct mp_image *source)
 {
     struct priv *p = f->priv;
+    if (image_has_dovi(source) &&
+        !p->dovi_warning_logged)
+    {
+        MP_WARN(
+            f,
+            "Dolby Vision detected; K7sEngine continues using the legacy "
+            "RGB conversion path. DOVI/Profile 5 color reshaping is not "
+            "fully supported for ONNX RGB models yet.\n");
+        p->dovi_warning_logged = true;
+    }
     const bool has_alpha =
         source->params.repr.alpha != PL_ALPHA_NONE ||
         (source->fmt.flags & MP_IMGFLAG_ALPHA);
@@ -1055,8 +1074,9 @@ static bool configure_converters(
     return true;
 }
 
-static void copy_output_attributes(struct mp_image *output,
-                                   struct mp_image *reference)
+static void copy_output_attributes(
+    struct mp_image *output,
+    struct mp_image *reference)
 {
     const struct pl_color_repr output_repr = output->params.repr;
     mp_image_copy_attributes(output, reference);
@@ -1804,7 +1824,9 @@ static bool decide_passthrough_from_first_frame(
             ? (uint64_t)source->w * (uint64_t)source->h
             : 0;
     p->resolution_decided = true;
-    if (area > p->skip_res_pixels) {
+    if (p->skip_res_pixels &&
+        area > p->skip_res_pixels)
+    {
         p->passthrough = true;
         MP_INFO(
             f,
@@ -1826,7 +1848,7 @@ static void k7e_process(struct mp_filter *f)
         passthrough_frame(f);
         return;
     }
-    if (!p->resolution_decided && p->skip_res_pixels &&
+    if (!p->resolution_decided &&
         decide_passthrough_from_first_frame(f))
     {
         return;
@@ -1972,6 +1994,9 @@ static void k7e_reset(struct mp_filter *f)
     p->input_generation += 1;
     if (!p->input_generation)
         p->input_generation = 1;
+    p->resolution_decided = false;
+    p->passthrough = false;
+    p->dovi_warning_logged = false;
     p->eof = false;
 }
 
@@ -2132,11 +2157,6 @@ static struct mp_filter *k7e_create(struct mp_filter *parent, void *options)
 
     mp_filter_add_pin(f, MP_PIN_IN, "in");
     mp_filter_add_pin(f, MP_PIN_OUT, "out");
-    if (!p->skip_res_pixels) {
-        p->resolution_decided = true;
-        if (!initialize_engine_resources(f))
-            goto error;
-    }
     return f;
 
 error:
