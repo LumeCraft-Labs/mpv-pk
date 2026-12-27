@@ -396,7 +396,7 @@ Available mpv-only filters are:
         libswscale and other FFmpeg components completely ignore this.
         ``none`` is available only starting from libplacebo vN.344.0.
 
-``k7e=model=<path>[:library=<path>][:runtime=<path>][:backend=dml][:device=0][:threads=1][:streams=2][:quality=efficient][:output-format=auto]``
+``k7e=model=<path>[:library=<path>][:runtime=<path>][:backend=dml|cuda|trt][:device=0][:threads=1][:streams=2][:quality=efficient][:output-format=auto][:skip-res=<WxH|pixels>]``
     Apply an ONNX super-resolution model through K7sEngine on Windows 11 x64.
     The model must expose one NCHW input and one NCHW output. One- and
     three-channel outputs are supported, and the input may contain an odd
@@ -416,11 +416,18 @@ Available mpv-only filters are:
     ``runtime``
         Optional path to ONNX Runtime's ``onnxruntime.dll``. If omitted,
         K7sEngine looks beside ``K7sEngine.dll`` first and then on ``PATH``.
-        CUDA 13.5 and cuDNN 9.29 runtimes are packaged beside the engine.
+        An explicit runtime path has priority. CUDA 13.5, cuDNN 9.29 and
+        TensorRT 11.5 runtimes are packaged beside the engine.
 
     ``backend``
-        Select ``dml``, ``cuda``, or ``trt``. This build implements ``dml``
-        and ``cuda``. CUDA uses ORT v1.32.0 with the bundled CUDA 13.5 runtime.
+        Select ``dml``, ``cuda``, or ``trt``. CUDA and TRT use ORT v1.32.0
+        with bundled CUDA 13.5/cuDNN 9.29 runtimes; TRT also uses TensorRT
+        11.5. The TRT engine and timing cache are built on first use and
+        reused per model, device and input size. While the first frame waits
+        for engine building or deserialization, a separate Windows progress
+        window reports the active session, elapsed time and recent TensorRT/ORT
+        logs. The full log is appended to ``k7se-trt.log`` in the engine cache
+        directory. It does not depend on the blocked mpv video/OSD render path.
 
     ``device``
         DirectML/CUDA device index. Default: 0.
@@ -431,6 +438,15 @@ Available mpv-only filters are:
     ``streams``
         Number of concurrent inference jobs. Results are returned in source
         order. Increase only as GPU memory permits. Default: 2.
+
+    ``skip-res``
+        Optional source-resolution bypass threshold. The value can be a
+        multiplication such as ``2048x1200``/``2048*1200`` or the resulting
+        pixel count, for example ``2457600``. The first received video frame
+        decides the mode. If its pixel area is strictly greater than the
+        threshold, all frames are passed through without loading K7sEngine,
+        creating ONNX sessions or constructing conversion graphs. Equal to the
+        threshold still runs inference. Omit or leave empty to disable.
 
     ``output-format``
         Select ``rgb24``, ``rgb48``, ``gbrp8``, ``gbrp10``, ``gbrp16``,
@@ -449,9 +465,15 @@ Available mpv-only filters are:
 
     Example on Windows 11:
 
-        ``mpv video.mkv --vf=k7e=model=~~/models/anime.onnx``
+        ``mpv video.mkv --vf=k7e=model=~~/models/foo.onnx``
 
-        ``mpv video.mkv --vf=k7e=backend=cuda:model=~~/models/anime.onnx``
+        ``mpv video.mkv --vf=k7e=backend=trt:model=~~/models/foo.onnx``
+
+        ``mpv video.mkv --vf=k7e=skip-res=2048x1200:model=~~/models/foo.onnx``
+
+    A TensorRT cache can also be prepared before playback:
+
+        ``k7se prepare --model foo.onnx --backend trt --width 1920 --height 1080``
 
 ``lavfi=graph[:sws-flags[:o=opts]]``
     Filter video using FFmpeg's libavfilter.

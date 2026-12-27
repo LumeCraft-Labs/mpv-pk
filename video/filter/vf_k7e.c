@@ -7,6 +7,9 @@
  * version 2.1 of the License, or (at your option) any later version.
  */
 
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -73,6 +76,8 @@ enum {
 };
 
 typedef struct K7sEngine_Session K7sEngine_Session;
+typedef void (*K7sEngine_ProgressCallback)(
+    void *user_data, const char *message);
 
 typedef struct K7sEngine_CreateOptions {
     uint32_t struct_size;
@@ -131,6 +136,9 @@ struct k7e_api {
     uint32_t (*get_abi_version)(void);
     const char *(*get_last_error)(void);
     int (*create)(const K7sEngine_CreateOptions *, K7sEngine_Session **);
+    int (*create_with_progress)(
+        const K7sEngine_CreateOptions *, K7sEngine_Session **,
+        K7sEngine_ProgressCallback, void *);
     void (*destroy)(K7sEngine_Session *);
     int (*get_model_info)(const K7sEngine_Session *, K7sEngine_ModelInfo *);
     int (*process)(K7sEngine_Session *, const K7sEngine_Frame *,
@@ -149,6 +157,7 @@ struct vf_k7e_opts {
     int streams;
     int output_format;
     int quality;
+    char *skip_res;
 };
 
 struct k7e_job {
@@ -185,6 +194,10 @@ struct priv {
     int input_component_bits;
     int output_engine_format;
     int quality;
+    uint64_t skip_res_pixels;
+    bool resolution_decided;
+    bool passthrough;
+    bool engine_initialized;
 
     struct mp_thread_pool *thread_pool;
     mp_mutex job_lock;
@@ -200,6 +213,443 @@ struct priv {
     uint64_t input_generation;
     bool eof;
 };
+
+#define K7E_PROGRESS_UPDATE (WM_APP + 1)
+#define K7E_PROGRESS_STOP (WM_APP + 2)
+
+static const wchar_t k7e_progress_class[] = L"K7sEngineTensorRTProgress";
+
+struct k7e_progress_window {
+    mp_thread thread;
+    mp_thread_id thread_id;
+    HANDLE ready;
+    mp_mutex lock;
+    HWND hwnd;
+    ULONGLONG start_tick;
+    char status[256];
+    char log[16384];
+    size_t log_length;
+    int scale_percent;
+    bool created;
+    bool visible;
+};
+
+static int k7e_progress_scale(
+    const struct k7e_progress_window *p, int value)
+{
+    return MPMAX(1, value * p->scale_percent / 100);
+}
+
+static void k7e_progress_get_snapshot(
+    struct k7e_progress_window *p,
+    wchar_t *status, size_t status_size,
+    wchar_t *log, size_t log_size)
+{
+    char message[sizeof(p->status)];
+    char tail[sizeof(p->log)];
+    mp_mutex_lock(&p->lock);
+    snprintf(message, sizeof(message), "%s", p->status);
+    size_t tail_length =
+        MPMIN(p->log_length, sizeof(tail) - 1);
+    memcpy(
+        tail, p->log + p->log_length - tail_length,
+        tail_length);
+    mp_mutex_unlock(&p->lock);
+    while (tail_length && tail[tail_length - 1] == '\n')
+        tail_length -= 1;
+    tail[tail_length] = '\0';
+    if (MultiByteToWideChar(
+            CP_UTF8, 0, message, -1,
+            status, (int)status_size) <= 0)
+    {
+        swprintf(
+            status, status_size,
+            L"Preparing TensorRT engine; the first build may take several minutes.");
+    }
+    if (MultiByteToWideChar(
+            CP_UTF8, 0, tail, -1,
+            log, (int)log_size) <= 0) {
+        log[0] = L'\0';
+    }
+}
+
+static void k7e_progress_callback(
+    void *user_data, const char *message)
+{
+    struct k7e_progress_window *p = user_data;
+    if (!p || !message || !message[0]) {
+        return;
+    }
+    size_t message_length = 0;
+    while (message_length < sizeof(p->log) - 1 &&
+           message[message_length]) {
+        message_length += 1;
+    }
+    const size_t capacity = sizeof(p->log);
+    size_t append_length = message_length + 1;
+    if (append_length >= capacity) {
+        append_length = capacity - 1;
+    }
+    mp_mutex_lock(&p->lock);
+    if (p->log_length + append_length >= capacity) {
+        size_t keep =
+            capacity - 1 - append_length;
+        if (keep < p->log_length) {
+            const char *start =
+                p->log + p->log_length - keep;
+            const char *newline =
+                memchr(start, '\n', keep);
+            if (newline) {
+                const size_t skipped =
+                    (size_t)(newline + 1 - start);
+                start += skipped;
+                keep -= skipped;
+            } else {
+                keep = 0;
+            }
+            memmove(
+                p->log, start, keep);
+            p->log_length = keep;
+        }
+    }
+    memcpy(
+        p->log + p->log_length,
+        message, append_length - 1);
+    p->log_length += append_length - 1;
+    p->log[p->log_length++] = '\n';
+    p->log[p->log_length] = '\0';
+    mp_mutex_unlock(&p->lock);
+}
+
+static LRESULT CALLBACK k7e_progress_wndproc(
+    HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    struct k7e_progress_window *p =
+        (struct k7e_progress_window *)GetWindowLongPtrW(
+            hwnd, GWLP_USERDATA);
+    switch (message) {
+    case WM_NCCREATE: {
+        const CREATESTRUCTW *create = (const CREATESTRUCTW *)lparam;
+        SetWindowLongPtrW(
+            hwnd, GWLP_USERDATA, (LONG_PTR)create->lpCreateParams);
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+    case WM_TIMER: {
+        if (!p)
+            return 0;
+        const ULONGLONG elapsed = GetTickCount64() - p->start_tick;
+        if (!p->visible && elapsed >= 500) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            p->visible = true;
+        }
+        if (p->visible)
+            InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case K7E_PROGRESS_UPDATE:
+        if (p && p->visible)
+            InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case K7E_PROGRESS_STOP:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        if (!p)
+            return 0;
+        PAINTSTRUCT paint;
+        HDC window_dc = BeginPaint(hwnd, &paint);
+        RECT client;
+        GetClientRect(hwnd, &client);
+        HDC dc = CreateCompatibleDC(window_dc);
+        HBITMAP buffer = CreateCompatibleBitmap(
+            window_dc, client.right, client.bottom);
+        if (!dc || !buffer) {
+            if (buffer)
+                DeleteObject(buffer);
+            if (dc)
+                DeleteDC(dc);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        HGDIOBJ previous_buffer =
+            SelectObject(dc, buffer);
+        HBRUSH background = CreateSolidBrush(RGB(248, 248, 248));
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+
+        const HFONT heading = CreateFontW(
+            -k7e_progress_scale(p, 24), 0, 0, 0,
+            FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        const HFONT body = CreateFontW(
+            -k7e_progress_scale(p, 16), 0, 0, 0,
+            FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        const HFONT log_font = CreateFontW(
+            -k7e_progress_scale(p, 15), 0, 0, 0,
+            FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        const HFONT previous_font = (HFONT)SelectObject(dc, heading);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(32, 32, 32));
+        const int margin = k7e_progress_scale(p, 24);
+        RECT title = {
+            margin, k7e_progress_scale(p, 16),
+            client.right - margin, k7e_progress_scale(p, 50),
+        };
+        DrawTextW(
+            dc, L"K7sEngine TensorRT preparation", -1, &title,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        wchar_t status[256];
+        wchar_t log[16384];
+        k7e_progress_get_snapshot(
+            p, status, MP_ARRAY_SIZE(status),
+            log, MP_ARRAY_SIZE(log));
+        SelectObject(dc, body);
+        RECT status_rect = {
+            margin, k7e_progress_scale(p, 54),
+            client.right - margin, k7e_progress_scale(p, 88),
+        };
+        DrawTextW(
+            dc, status, -1, &status_rect,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+
+        const ULONGLONG elapsed_ms =
+            GetTickCount64() - p->start_tick;
+        const ULONGLONG elapsed_seconds = elapsed_ms / 1000;
+        wchar_t elapsed[96];
+        swprintf(
+            elapsed, MP_ARRAY_SIZE(elapsed),
+            L"Elapsed %llu:%02llu",
+            elapsed_seconds / 60, elapsed_seconds % 60);
+        RECT elapsed_rect = {
+            margin, k7e_progress_scale(p, 90),
+            client.right - margin, k7e_progress_scale(p, 116),
+        };
+        SetTextColor(dc, RGB(96, 96, 96));
+        DrawTextW(
+            dc, elapsed, -1, &elapsed_rect,
+            DT_LEFT | DT_SINGLELINE);
+
+        RECT track = {
+            margin, k7e_progress_scale(p, 120),
+            client.right - margin, k7e_progress_scale(p, 136),
+        };
+        HBRUSH track_brush = CreateSolidBrush(RGB(222, 222, 222));
+        FillRect(dc, &track, track_brush);
+        DeleteObject(track_brush);
+        const int track_width = track.right - track.left;
+        const int segment_width =
+            MPMAX(k7e_progress_scale(p, 72), track_width / 4);
+        const int travel = MPMAX(1, track_width - segment_width);
+        const int offset = (int)((elapsed_ms / 12) % (ULONGLONG)travel);
+        RECT segment = {
+            track.left + offset,
+            track.top,
+            track.left + offset + segment_width,
+            track.bottom,
+        };
+        HBRUSH segment_brush = CreateSolidBrush(RGB(0, 120, 212));
+        FillRect(dc, &segment, segment_brush);
+        DeleteObject(segment_brush);
+
+        RECT log_panel = {
+            margin, k7e_progress_scale(p, 148),
+            client.right - margin,
+            client.bottom - k7e_progress_scale(p, 20),
+        };
+        HBRUSH log_background = CreateSolidBrush(RGB(31, 31, 31));
+        FillRect(dc, &log_panel, log_background);
+        DeleteObject(log_background);
+        RECT log_text = {
+            log_panel.left + k7e_progress_scale(p, 12),
+            log_panel.top + k7e_progress_scale(p, 10),
+            log_panel.right - k7e_progress_scale(p, 12),
+            log_panel.bottom - k7e_progress_scale(p, 10),
+        };
+        SelectObject(dc, log_font);
+        SetTextColor(dc, RGB(225, 225, 225));
+        const UINT log_flags =
+            DT_LEFT | DT_TOP | DT_EXPANDTABS |
+            DT_WORDBREAK | DT_NOPREFIX;
+        RECT measured_log = log_text;
+        const int measured_height = DrawTextW(
+            dc, log, -1, &measured_log,
+            log_flags | DT_CALCRECT);
+        if (measured_height > 0) {
+            RECT drawn_log = log_text;
+            drawn_log.top =
+                log_text.bottom - measured_height;
+            drawn_log.bottom =
+                drawn_log.top + measured_height;
+            const int saved_dc = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                log_text.left, log_text.top,
+                log_text.right, log_text.bottom);
+            DrawTextW(
+                dc, log, -1, &drawn_log, log_flags);
+            RestoreDC(dc, saved_dc);
+        }
+
+        SelectObject(dc, previous_font);
+        DeleteObject(heading);
+        DeleteObject(body);
+        DeleteObject(log_font);
+        BitBlt(
+            window_dc,
+            0, 0, client.right, client.bottom,
+            dc, 0, 0, SRCCOPY);
+        SelectObject(dc, previous_buffer);
+        DeleteObject(buffer);
+        DeleteDC(dc);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+}
+
+static unsigned __stdcall k7e_progress_thread(void *arg)
+{
+    struct k7e_progress_window *p = arg;
+    p->thread_id = mp_thread_current_id();
+    mp_thread_set_name("k7e-trt-progress");
+
+    WNDCLASSEXW window_class = {
+        .cbSize = sizeof(window_class),
+        .lpfnWndProc = k7e_progress_wndproc,
+        .hInstance = GetModuleHandleW(NULL),
+        .hCursor = LoadCursorW(NULL, IDC_ARROW),
+        .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1),
+        .lpszClassName = k7e_progress_class,
+    };
+    const ATOM atom = RegisterClassExW(&window_class);
+    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        SetEvent(p->ready);
+        MP_THREAD_RETURN();
+    }
+
+    RECT work_area = {0};
+    SystemParametersInfoW(
+        SPI_GETWORKAREA, 0, &work_area, 0);
+    const int available_width = MPMAX(
+        320,
+        work_area.right - work_area.left -
+            k7e_progress_scale(p, 48));
+    const int available_height = MPMAX(
+        240,
+        work_area.bottom - work_area.top -
+            k7e_progress_scale(p, 48));
+    const int width =
+        MPMIN(k7e_progress_scale(p, 760), available_width);
+    const int height =
+        MPMIN(k7e_progress_scale(p, 440), available_height);
+    const int x = work_area.left +
+                  (work_area.right - work_area.left - width) / 2;
+    const int y = work_area.top +
+                  (work_area.bottom - work_area.top - height) / 2;
+    p->hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        k7e_progress_class,
+        L"K7sEngine TensorRT",
+        WS_POPUP | WS_CAPTION,
+        x, y, width, height,
+        NULL, NULL, window_class.hInstance, p);
+    p->created = p->hwnd != NULL;
+    if (p->created)
+        SetTimer(p->hwnd, 1, 500, NULL);
+    SetEvent(p->ready);
+    if (!p->created)
+        MP_THREAD_RETURN();
+
+    MSG message;
+    while (GetMessageW(&message, NULL, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    MP_THREAD_RETURN();
+}
+
+static struct k7e_progress_window *k7e_progress_start(
+    struct mp_filter *f)
+{
+    struct k7e_progress_window *p =
+        calloc(1, sizeof(*p));
+    if (!p) {
+        MP_WARN(f, "Could not allocate TensorRT progress window state.\n");
+        return NULL;
+    }
+    p->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!p->ready) {
+        MP_WARN(f, "Could not create TensorRT progress window event.\n");
+        free(p);
+        return NULL;
+    }
+    mp_mutex_init(&p->lock);
+    p->start_tick = GetTickCount64();
+    const UINT dpi = GetDpiForSystem();
+    p->scale_percent =
+        (int)MPCLAMP(dpi * 100 / 96, 100, 300);
+    snprintf(
+        p->status, sizeof(p->status),
+        "TensorRT: loading or building engine");
+    if (mp_thread_create(&p->thread, k7e_progress_thread, p)) {
+        MP_WARN(f, "Could not start TensorRT progress window thread.\n");
+        CloseHandle(p->ready);
+        mp_mutex_destroy(&p->lock);
+        free(p);
+        return NULL;
+    }
+    WaitForSingleObject(p->ready, INFINITE);
+    if (!p->created) {
+        MP_WARN(f, "Could not create TensorRT progress window.\n");
+        mp_thread_join(p->thread);
+        CloseHandle(p->ready);
+        mp_mutex_destroy(&p->lock);
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+static void k7e_progress_set(
+    struct k7e_progress_window *p, int current, int total)
+{
+    if (!p)
+        return;
+    mp_mutex_lock(&p->lock);
+    snprintf(
+        p->status, sizeof(p->status),
+        "TensorRT session %d/%d: preparing engine",
+        current, total);
+    mp_mutex_unlock(&p->lock);
+    PostMessageW(p->hwnd, K7E_PROGRESS_UPDATE, 0, 0);
+}
+
+static void k7e_progress_stop(struct k7e_progress_window *p)
+{
+    if (!p)
+        return;
+    if (!PostMessageW(p->hwnd, K7E_PROGRESS_STOP, 0, 0))
+        PostThreadMessageW(
+            (DWORD)p->thread_id, WM_QUIT, 0, 0);
+    mp_thread_join(p->thread);
+    CloseHandle(p->ready);
+    mp_mutex_destroy(&p->lock);
+    free(p);
+}
 
 static void close_library(void *handle)
 {
@@ -253,6 +703,7 @@ static bool load_engine(struct mp_filter *f)
     LOAD_SYMBOL(get_abi_version, "K7sEngine_GetAbiVersion");
     LOAD_SYMBOL(get_last_error, "K7sEngine_GetLastError");
     LOAD_SYMBOL(create, "K7sEngine_Create");
+    LOAD_SYMBOL(create_with_progress, "K7sEngine_CreateWithProgress");
     LOAD_SYMBOL(destroy, "K7sEngine_Destroy");
     LOAD_SYMBOL(get_model_info, "K7sEngine_GetModelInfo");
     LOAD_SYMBOL(process, "K7sEngine_Process");
@@ -268,8 +719,9 @@ static bool load_engine(struct mp_filter *f)
     return true;
 }
 
-static bool create_session(
-    struct mp_filter *f, uint32_t input_width, uint32_t input_height)
+static bool create_session_impl(
+    struct mp_filter *f, uint32_t input_width, uint32_t input_height,
+    struct k7e_progress_window *progress)
 {
     struct priv *p = f->priv;
     char *model_path = mp_get_user_path(f, f->global, p->opts->model);
@@ -296,7 +748,14 @@ static bool create_session(
         return false;
     }
     for (int n = 0; n < p->opts->streams; n++) {
-        if (p->api.create(&options, &p->sessions[n]) != K7SENGINE_OK) {
+        k7e_progress_set(progress, n + 1, p->opts->streams);
+        const int status =
+            p->opts->backend == K7SENGINE_BACKEND_TENSORRT
+                ? p->api.create_with_progress(
+                      &options, &p->sessions[n],
+                      k7e_progress_callback, progress)
+                : p->api.create(&options, &p->sessions[n]);
+        if (status != K7SENGINE_OK) {
             MP_FATAL(f, "Could not create K7sEngine session %d: %s\n",
                      n, engine_error(p));
             return false;
@@ -323,6 +782,19 @@ static bool create_session(
             p->model.input_channels, p->model.output_channels,
             p->model.temporal_frames);
     return true;
+}
+
+static bool create_session(
+    struct mp_filter *f, uint32_t input_width, uint32_t input_height)
+{
+    struct priv *p = f->priv;
+    struct k7e_progress_window *progress = NULL;
+    if (p->opts->backend == K7SENGINE_BACKEND_TENSORRT)
+        progress = k7e_progress_start(f);
+    const bool result =
+        create_session_impl(f, input_width, input_height, progress);
+    k7e_progress_stop(progress);
+    return result;
 }
 
 static void clear_frames(struct priv *p)
@@ -1303,9 +1775,63 @@ static void clear_jobs(struct priv *p)
     p->num_pending = 0;
 }
 
+static bool initialize_engine_resources(struct mp_filter *f);
+
+static void passthrough_frame(struct mp_filter *f)
+{
+    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
+        return;
+    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
+    mp_pin_in_write(f->ppins[1], frame);
+}
+
+static bool decide_passthrough_from_first_frame(
+    struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+    if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
+        return false;
+
+    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
+    if (frame.type != MP_FRAME_VIDEO) {
+        mp_pin_in_write(f->ppins[1], frame);
+        return true;
+    }
+
+    struct mp_image *source = frame.data;
+    const uint64_t area =
+        source->w > 0 && source->h > 0
+            ? (uint64_t)source->w * (uint64_t)source->h
+            : 0;
+    p->resolution_decided = true;
+    if (area > p->skip_res_pixels) {
+        p->passthrough = true;
+        MP_INFO(
+            f,
+            "K7sEngine bypassed: first frame %dx%d (%" PRIu64
+            " pixels) exceeds skip-res=%" PRIu64 ".\n",
+            source->w, source->h, area, p->skip_res_pixels);
+        mp_pin_in_write(f->ppins[1], frame);
+        return true;
+    }
+
+    mp_pin_out_unread(f->ppins[0], frame);
+    return false;
+}
+
 static void k7e_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
+    if (p->passthrough) {
+        passthrough_frame(f);
+        return;
+    }
+    if (!p->resolution_decided && p->skip_res_pixels &&
+        decide_passthrough_from_first_frame(f))
+    {
+        return;
+    }
+
     bool output_needed =
         mp_pin_in_needs_data(f->ppins[1]);
     bool output_written = false;
@@ -1348,6 +1874,11 @@ static void k7e_process(struct mp_filter *f)
         struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
         if (frame.type == MP_FRAME_VIDEO) {
             struct mp_image *source = frame.data;
+            if (!initialize_engine_resources(f)) {
+                mp_frame_unref(&frame);
+                mp_filter_internal_mark_failed(f);
+                return;
+            }
             resolve_quality(p, source);
             if (!p->num_sessions &&
                 (!create_session(f, source->w, source->h) ||
@@ -1460,6 +1991,62 @@ static void k7e_destroy(struct mp_filter *f)
     mp_filter_free_children(f);
 }
 
+static bool parse_skip_res(
+    const char *value, uint64_t *pixels)
+{
+    if (!value || !value[0])
+        return false;
+
+    const char *first_text = value;
+    while (isspace((unsigned char)*first_text))
+        first_text += 1;
+    if (!isdigit((unsigned char)*first_text))
+        return false;
+    char *first_end = NULL;
+    errno = 0;
+    const uint64_t first =
+        strtoull(first_text, &first_end, 10);
+    if (errno || first_end == value || first == 0)
+        return false;
+
+    while (isspace((unsigned char)*first_end))
+        first_end += 1;
+    if (!*first_end) {
+        *pixels = first;
+        return true;
+    }
+
+    const char separator = *first_end;
+    if (separator != 'x' &&
+        separator != 'X' &&
+        separator != '*')
+    {
+        return false;
+    }
+
+    const char *second_text = first_end + 1;
+    while (isspace((unsigned char)*second_text))
+        second_text += 1;
+    if (!isdigit((unsigned char)*second_text))
+        return false;
+    char *second_end = NULL;
+    errno = 0;
+    const uint64_t second =
+        strtoull(second_text, &second_end, 10);
+    if (errno || second_end == second_text || second == 0)
+        return false;
+    while (isspace((unsigned char)*second_end))
+        second_end += 1;
+    if (*second_end ||
+        first > UINT64_MAX / second)
+    {
+        return false;
+    }
+
+    *pixels = first * second;
+    return true;
+}
+
 static const struct mp_filter_info k7e_filter = {
     .name = "k7e",
     .process = k7e_process,
@@ -1468,33 +2055,18 @@ static const struct mp_filter_info k7e_filter = {
     .priv_size = sizeof(struct priv),
 };
 
-static struct mp_filter *k7e_create(struct mp_filter *parent, void *options)
+static bool initialize_engine_resources(struct mp_filter *f)
 {
-    struct mp_filter *f = mp_filter_create(parent, &k7e_filter);
-    if (!f) {
-        talloc_free(options);
-        return NULL;
-    }
-
     struct priv *p = f->priv;
-    p->opts = talloc_steal(p, options);
-    p->input_generation = 1;
-    mp_mutex_init(&p->job_lock);
-    mp_cond_init(&p->job_done);
-    if (!p->opts->model || !p->opts->model[0]) {
-        MP_FATAL(f, "The 'model' parameter is required.\n");
-        goto error;
-    }
-
-    mp_filter_add_pin(f, MP_PIN_IN, "in");
-    mp_filter_add_pin(f, MP_PIN_OUT, "out");
+    if (p->engine_initialized)
+        return true;
     if (!load_engine(f))
-        goto error;
+        return false;
     p->thread_pool = mp_thread_pool_create(
         f, p->opts->streams, p->opts->streams, p->opts->streams);
     if (!p->thread_pool) {
         MP_FATAL(f, "Could not create K7sEngine worker threads.\n");
-        goto error;
+        return false;
     }
     MP_INFO(f, "K7sEngine using %d concurrent inference stream%s.\n",
             p->opts->streams, p->opts->streams == 1 ? "" : "s");
@@ -1525,7 +2097,46 @@ static struct mp_filter *k7e_create(struct mp_filter *parent, void *options)
     p->convert_opaque = mp_autoconvert_create(f);
     p->convert_alpha = mp_autoconvert_create(f);
     if (!p->convert_opaque || !p->convert_alpha)
+        return false;
+    p->engine_initialized = true;
+    return true;
+}
+
+static struct mp_filter *k7e_create(struct mp_filter *parent, void *options)
+{
+    struct mp_filter *f = mp_filter_create(parent, &k7e_filter);
+    if (!f) {
+        talloc_free(options);
+        return NULL;
+    }
+
+    struct priv *p = f->priv;
+    p->opts = talloc_steal(p, options);
+    p->input_generation = 1;
+    mp_mutex_init(&p->job_lock);
+    mp_cond_init(&p->job_done);
+    if (!p->opts->model || !p->opts->model[0]) {
+        MP_FATAL(f, "The 'model' parameter is required.\n");
         goto error;
+    }
+    if (p->opts->skip_res && p->opts->skip_res[0] &&
+        !parse_skip_res(
+            p->opts->skip_res, &p->skip_res_pixels))
+    {
+        MP_FATAL(
+            f,
+            "Invalid skip-res '%s'; expected WIDTHxHEIGHT or pixel count.\n",
+            p->opts->skip_res);
+        goto error;
+    }
+
+    mp_filter_add_pin(f, MP_PIN_IN, "in");
+    mp_filter_add_pin(f, MP_PIN_OUT, "out");
+    if (!p->skip_res_pixels) {
+        p->resolution_decided = true;
+        if (!initialize_engine_resources(f))
+            goto error;
+    }
     return f;
 
 error:
@@ -1588,6 +2199,7 @@ static const m_option_t k7e_opts_fields[] = {
     {"streams", OPT_INT(streams), M_RANGE(1, 8)},
     {"output-format", OPT_CHOICE_C(output_format, output_format_names)},
     {"quality", OPT_CHOICE_C(quality, quality_names)},
+    {"skip-res", OPT_STRING(skip_res)},
     {0}
 };
 
